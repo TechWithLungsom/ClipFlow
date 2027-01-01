@@ -61,11 +61,13 @@ function App() {
         b.createdAt - a.createdAt
     );
 
-  // Clear all clipboard history
-  function handleClearHistory() {
-    clearHistory();
-    setSearch("");
-    setFilter("all");
+  async function handleClearHistory() {
+    const success = await clearHistory();
+
+    if (success) {
+      setSearch("");
+      setFilter("all");
+    }
   }
 
   return (
@@ -194,10 +196,10 @@ function App() {
       <footer className="footer">
         <span>
           <ShieldCheck size={15} />
-          Local and private
+          Stored locally
         </span>
 
-        <span>v0.2.0</span>
+        <span>v0.3.0</span>
       </footer>
     </main>
   );

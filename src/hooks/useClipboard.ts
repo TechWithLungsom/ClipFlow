@@ -1,85 +1,127 @@
 
-import { useEffect, useState } from "react";
+import {
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+} from "react";
+
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 import type { ClipboardEntry } from "../types/clipboard";
 
-const MAX_HISTORY = 100;
-
 export function useClipboard() {
-  const [history, setHistory] = useState<ClipboardEntry[]>([]);
-  const [monitoring, setMonitoring] = useState(false);
+  const [history, setHistory] =
+    useState<ClipboardEntry[]>([]);
+
+  const [monitoring, setMonitoring] =
+    useState(false);
+
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
 
+  const requestId = useRef(0);
+  const toggling = useRef(false);
+
+  // Retrieve clipboard history from SQLite
+  const loadHistory = useCallback(async () => {
+    const currentRequest = ++requestId.current;
+
+    try {
+      const items = await invoke<ClipboardEntry[]>(
+        "get_history"
+      );
+
+      // Ignore outdated responses
+      if (currentRequest === requestId.current) {
+        setHistory(items);
+        setError("");
+      }
+
+      return true;
+    } catch (err) {
+      if (currentRequest === requestId.current) {
+        setError(String(err));
+      }
+
+      return false;
+    }
+  }, []);
+
+  // Load history and register event listeners
   useEffect(() => {
     let disposed = false;
-    let cleanup: (() => void) | undefined;
+    const cleanups: (() => void)[] = [];
 
-    listen<string>("clipboard-changed", (event) => {
-      if (disposed) return;
-
-      const content = event.payload;
-
-      setHistory((previous) => {
-        const existing = previous.find(
-          (item) => item.content === content
+    async function initialize() {
+      try {
+        const unlistenHistory = await listen(
+          "history-updated",
+          () => {
+            if (!disposed) {
+              void loadHistory();
+            }
+          }
         );
 
-        const newItem: ClipboardEntry = {
-          id: existing?.id ?? crypto.randomUUID(),
-          content,
-          type: /^https?:\/\/\S+$/i.test(content.trim())
-            ? "link"
-            : "text",
-          createdAt: Date.now(),
-          pinned: existing?.pinned ?? false,
-        };
-
-        const remaining = previous.filter(
-          (item) => item.content !== content
-        );
-
-        const updated = [newItem, ...remaining];
-
-        const pinned = updated.filter(
-          (item) => item.pinned
-        );
-
-        const unpinned = updated.filter(
-          (item) => !item.pinned
-        );
-
-        return [
-          ...pinned,
-          ...unpinned.slice(
-            0,
-            Math.max(0, MAX_HISTORY - pinned.length)
-          ),
-        ];
-      });
-    })
-      .then((unlisten) => {
         if (disposed) {
-          unlisten();
-        } else {
-          cleanup = unlisten;
+          unlistenHistory();
+          return;
+        }
+
+        cleanups.push(unlistenHistory);
+
+        const unlistenError = await listen<string>(
+          "history-error",
+          (event) => {
+            if (!disposed) {
+              setError(event.payload);
+            }
+          }
+        );
+
+        if (disposed) {
+          unlistenError();
+          return;
+        }
+
+        cleanups.push(unlistenError);
+
+        await loadHistory();
+
+        const enabled = await invoke<boolean>(
+          "get_monitoring"
+        );
+
+        if (!disposed) {
+          setMonitoring(enabled);
           setReady(true);
         }
-      })
-      .catch((err) => {
-        if (!disposed) setError(String(err));
-      });
+      } catch (err) {
+        if (!disposed) {
+          setError(String(err));
+        }
+      }
+    }
+
+    void initialize();
 
     return () => {
       disposed = true;
-      cleanup?.();
-    };
-  }, []);
+      requestId.current++;
 
+      cleanups.forEach((cleanup) => cleanup());
+    };
+  }, [loadHistory]);
+
+  // Start or pause monitoring
   async function toggleMonitoring() {
+    if (toggling.current) return;
+
+    toggling.current = true;
+
     try {
       const next = !monitoring;
 
@@ -91,38 +133,60 @@ export function useClipboard() {
       setError("");
     } catch (err) {
       setError(String(err));
+    } finally {
+      toggling.current = false;
     }
   }
 
-  async function copyItem(content: string) {
+  // Copy a saved item
+  async function copyItem(
+    content: string
+  ): Promise<boolean> {
     try {
       await writeText(content);
       setError("");
+
       return true;
     } catch (err) {
       setError(String(err));
+
       return false;
     }
   }
 
-  function deleteItem(id: string) {
-    setHistory((previous) =>
-      previous.filter((item) => item.id !== id)
-    );
+  // Delete an item from SQLite
+  async function deleteItem(id: string) {
+    try {
+      await invoke("delete_item", { id });
+      await loadHistory();
+    } catch (err) {
+      setError(String(err));
+    }
   }
 
-  function togglePin(id: string) {
-    setHistory((previous) =>
-      previous.map((item) =>
-        item.id === id
-          ? { ...item, pinned: !item.pinned }
-          : item
-      )
-    );
+  // Toggle the pin status in SQLite
+  async function togglePin(id: string) {
+    try {
+      await invoke("toggle_pin", { id });
+      await loadHistory();
+    } catch (err) {
+      setError(String(err));
+    }
   }
 
-  function clearHistory() {
-    setHistory([]);
+  // Clear the entire SQLite history
+  async function clearHistory(): Promise<boolean> {
+    try {
+      await invoke("clear_history");
+
+      await loadHistory();
+
+      return true;
+    } catch (err) {
+      setError(String(err));
+
+      return false;
+    }
   }
 
   return {
@@ -135,5 +199,6 @@ export function useClipboard() {
     deleteItem,
     togglePin,
     clearHistory,
+    loadHistory,
   };
 }
